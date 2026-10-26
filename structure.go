@@ -2,14 +2,17 @@ package structure
 
 import (
 	"bufio"
+	"bytes"
+	"compress/zlib"
 	"fmt"
-	"github.com/df-mc/dragonfly/server/world"
-	"github.com/df-mc/dragonfly/server/world/chunk"
-	"github.com/sandertv/gophertunnel/minecraft/nbt"
 	"go/ast"
 	"io"
 	"os"
 	"reflect"
+
+	"github.com/df-mc/dragonfly/server/world"
+	"github.com/df-mc/dragonfly/server/world/chunk"
+	"github.com/sandertv/gophertunnel/minecraft/nbt"
 )
 
 // Structure holds the data of an .mcstructure file. Structure implements the world.Structure interface. It
@@ -19,14 +22,83 @@ type Structure struct {
 	*structure
 }
 
+type diskStructure struct {
+	FormatVersion int32   `nbt:"format_version"`
+	Compression   int32   `nbt:"compression,omitempty"`
+	Size          []int32 `nbt:"size"`
+	Origin        []int32 `nbt:"structure_world_origin"`
+	Structure     any     `nbt:"structure"`
+}
+
+type diskStructureData struct {
+	BlockIndices []any              `nbt:"block_indices"`
+	Entities     []map[string]any   `nbt:"entities"`
+	Palettes     map[string]palette `nbt:"palette"`
+}
+
+// decompress decompresses the given data using zlib. It is used for structures
+// with the compression tag set to 1.
+func decompress(b []byte) ([]byte, error) {
+	r, err := zlib.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, fmt.Errorf("create decompressor: %w", err)
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}
+
 // Read attempts to read a Structure from the io.Reader passed. If successful, the Structure returned is
 // valid and the error is nil.
 // Read uses a palette name of 'default' by default. UsePalette may be used to change the name of the
 // palette to use.
 func Read(r io.Reader) (Structure, error) {
-	s := &structure{}
-	if err := nbt.NewDecoderWithEncoding(r, nbt.LittleEndian).Decode(s); err != nil {
-		return Structure{}, fmt.Errorf("decode structure: %v", err.Error())
+	disk := &diskStructure{}
+	if err := nbt.NewDecoderWithEncoding(r, nbt.LittleEndian).Decode(disk); err != nil {
+		return Structure{}, fmt.Errorf("decode structure: %w", err)
+	}
+	var b []byte
+	var err error
+	if disk.Compression != 0 {
+		if disk.FormatVersion != 2 || disk.Compression != 1 {
+			return Structure{}, fmt.Errorf("unsupported compression %d for format version %d", disk.Compression, disk.FormatVersion)
+		}
+		compressed, ok := byteArray(disk.Structure)
+		if !ok {
+			return Structure{}, fmt.Errorf("structure tag must be a TAG_ByteArray, got %T", disk.Structure)
+		}
+		b, err = decompress(compressed)
+		if err != nil {
+			return Structure{}, fmt.Errorf("decompress: %w", err)
+		}
+	} else {
+		if _, ok := disk.Structure.(map[string]any); !ok {
+			return Structure{}, fmt.Errorf("expected structure to be TAG_Compound, got %T", disk.Structure)
+		}
+		// NBT has no map-to-struct conversion, so reuse its encoder and decoder.
+		b, err = nbt.MarshalEncoding(disk.Structure, nbt.LittleEndian)
+		if err != nil {
+			return Structure{}, fmt.Errorf("encode structure: %w", err)
+		}
+	}
+	var data diskStructureData
+	if err := nbt.UnmarshalEncoding(b, &data, nbt.LittleEndian); err != nil {
+		return Structure{}, fmt.Errorf("decode structure: %w", err)
+	}
+
+	indices, err := decodeBlockIndices(data.BlockIndices, disk.FormatVersion)
+	if err != nil {
+		return Structure{}, fmt.Errorf("decode structure: %w", err)
+	}
+	s := &structure{
+		FormatVersion: disk.FormatVersion,
+		Size:          disk.Size,
+		Origin:        disk.Origin,
+		Compression:   disk.Compression,
+		Structure: structureData{
+			BlockIndices: indices,
+			Entities:     data.Entities,
+			Palettes:     data.Palettes,
+		},
 	}
 	if err := s.check(); err != nil {
 		return Structure{}, fmt.Errorf("verify structure: %w", err)
@@ -35,6 +107,17 @@ func Read(r io.Reader) (Structure, error) {
 	str.UsePalette("default")
 	str.prepare()
 	return str, nil
+}
+
+// byteArray attempts to convert the given byte array to a byte slice.
+func byteArray(value any) ([]byte, bool) {
+	v := reflect.ValueOf(value)
+	if !v.IsValid() || v.Kind() != reflect.Array || v.Type().Elem().Kind() != reflect.Uint8 {
+		return nil, false
+	}
+	b := make([]byte, v.Len())
+	reflect.Copy(reflect.ValueOf(b), v)
+	return b, true
 }
 
 // ReadFile attempts to read a Structure from a file at the path passed. If successful, the error returned is
@@ -53,11 +136,62 @@ func ReadFile(file string) (Structure, error) {
 // Write writes a Structure to the io.Writer passed. If successful, the error returned is nil.
 func Write(w io.Writer, s Structure) error {
 	s.Structure.Palettes[s.paletteName] = *s.palette
+	indices, err := encodeBlockIndices(s.Structure.BlockIndices)
+	if err != nil {
+		return fmt.Errorf("encode structure: %w", err)
+	}
+	disk := diskStructure{
+		FormatVersion: version,
+		Size:          s.Size,
+		Origin:        s.Origin,
+		Compression:   s.Compression,
+		Structure: diskStructureData{
+			BlockIndices: indices,
+			Entities:     s.Structure.Entities,
+			Palettes:     s.Structure.Palettes,
+		},
+	}
+	if disk.Compression != 0 {
+		if disk.Compression != 1 {
+			return fmt.Errorf("unsupported compression %d for format version %d", disk.Compression, disk.FormatVersion)
+		}
+		data, err := nbt.MarshalEncoding(disk.Structure, nbt.LittleEndian)
+		if err != nil {
+			return fmt.Errorf("encode structure: %w", err)
+		}
+		b, err := compress(data)
+		if err != nil {
+			return fmt.Errorf("compress: %w", err)
+		}
+		disk.Structure = makeArray(b)
+	}
 
-	if err := nbt.NewEncoderWithEncoding(w, nbt.LittleEndian).Encode(s.structure); err != nil {
+	if err := nbt.NewEncoderWithEncoding(w, nbt.LittleEndian).Encode(disk); err != nil {
 		return fmt.Errorf("encode structure: %w", err)
 	}
 	return nil
+}
+
+// makeArray converts the given slice into an array.
+func makeArray[E any](slice []E) any {
+	array := reflect.New(reflect.ArrayOf(len(slice), reflect.TypeFor[E]())).Elem()
+	reflect.Copy(array, reflect.ValueOf(slice))
+	return array.Interface()
+}
+
+// compress compresses the given data using zlib. It is used for structures
+// with the compression tag set to 1.
+func compress(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w := zlib.NewWriter(&buf)
+	if _, err := w.Write(b); err != nil {
+		_ = w.Close()
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // WriteFile writes a Structure to the file passed. If successful, the error returned is nil. WriteFile
@@ -75,8 +209,8 @@ func WriteFile(file string, s Structure) error {
 	return Write(w, s)
 }
 
-// New creates a new Structure and initialises it with air blocks. The Structure returned may be written to
-// using Structure.Set and Structure.SetAdditionalLiquid and the palette may be changed by using UsePalette.
+// New creates a new Structure and initialises it with air blocks. The Structure returned may be changed using
+// Structure.Set, and its palette may be changed using Structure.UsePalette.
 func New(dimensions [3]int) Structure {
 	front := make([]int32, dimensions[0]*dimensions[1]*dimensions[2])
 	liquids := make([]int32, dimensions[0]*dimensions[1]*dimensions[2])
@@ -116,7 +250,7 @@ func (s Structure) UsePalette(name string) {
 	if len(s.palette.BlockPalette) == 0 {
 		s.palette.BlockPalette = []block{{
 			Name:    "minecraft:air",
-			States:  map[string]interface{}{},
+			States:  map[string]any{},
 			Version: chunk.CurrentBlockVersion,
 		}}
 	}
@@ -134,7 +268,7 @@ func (s Structure) RotateRight() Structure {
 	return s.rotate(1)
 }
 
-// rotate returns a new structure with the same contents but rotated 90 degrees in the specificed direction.
+// rotate returns a new structure with the same contents but rotated 90 degrees in the specified direction.
 func (s Structure) rotate(direction int) Structure {
 	sizeX, sizeY, sizeZ := int(s.Size[0]), int(s.Size[1]), int(s.Size[2])
 	newStructure := New([3]int{sizeZ, sizeY, sizeX})

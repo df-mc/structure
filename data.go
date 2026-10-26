@@ -2,11 +2,13 @@ package structure
 
 import (
 	"fmt"
+	"reflect"
+	"strconv"
+	"unsafe"
+
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/df-mc/dragonfly/server/world/chunk"
 	"github.com/df-mc/worldupgrader/blockupgrader"
-	"strconv"
-	"unsafe"
 )
 
 // structure is the outer wrapper of the structure. It holds the version of the structure, its dimensions,
@@ -16,6 +18,7 @@ type structure struct {
 	Size          []int32       `nbt:"size"`
 	Origin        []int32       `nbt:"structure_world_origin"`
 	Structure     structureData `nbt:"structure"`
+	Compression   int32         `nbt:"compression,omitempty"`
 
 	palette       *palette
 	paletteName   string
@@ -33,7 +36,10 @@ type parsedBlock struct {
 	hasNBT bool
 }
 
-const version = 1
+const (
+	minimumVersion = 1
+	version        = 2
+)
 
 var (
 	// Check to ensure that *structure implements the world.Structure interface.
@@ -167,7 +173,7 @@ func (s *structure) parsePaletteEntry(bl block) {
 
 // lookup looks up the world.Block passed in the palette of the structure. If not found, the value returned is
 // -1.
-func (s *structure) lookup(name string, properties map[string]interface{}) int32 {
+func (s *structure) lookup(name string, properties map[string]any) int32 {
 	for index, block := range s.palette.BlockPalette {
 		if block.Name == name {
 			allEqual := true
@@ -188,8 +194,8 @@ func (s *structure) lookup(name string, properties map[string]interface{}) int32
 // check verifies if the structure is valid. It returns an error if anything in the structure was found to be
 // incorrect.
 func (s *structure) check() error {
-	if s.FormatVersion != version {
-		return fmt.Errorf("unsupported format version %v: expected version %v", s.FormatVersion, version)
+	if s.FormatVersion < minimumVersion || s.FormatVersion > version {
+		return fmt.Errorf("unsupported format version %v: expected a version from %v through %v", s.FormatVersion, minimumVersion, version)
 	}
 	if l := len(s.Size); l != 3 {
 		return fmt.Errorf("structure size must have 3 values, but got %v (%v)", l, s.Size)
@@ -228,15 +234,73 @@ func (s *structure) check() error {
 	return nil
 }
 
+// decodeBlockIndices converts the version-specific NBT representation of block index layers to slices.
+func decodeBlockIndices(layers []any, formatVersion int32) ([][]int32, error) {
+	if formatVersion == 1 && len(layers) != 2 {
+		return nil, fmt.Errorf("version 1 block_indices must contain 2 layers, got %v", len(layers))
+	}
+	if formatVersion == 2 && (len(layers) < 1 || len(layers) > 2) {
+		return nil, fmt.Errorf("version 2 block_indices must contain 1 or 2 layers, got %v", len(layers))
+	}
+
+	indices := make([][]int32, len(layers))
+	for i, layer := range layers {
+		value := reflect.ValueOf(layer)
+		if formatVersion == 1 && value.Kind() != reflect.Slice {
+			return nil, fmt.Errorf("version 1 block_indices layer %v must be a TAG_List", i)
+		}
+		if formatVersion == 2 && value.Kind() != reflect.Array {
+			return nil, fmt.Errorf("version 2 block_indices layer %v must be a TAG_IntArray", i)
+		}
+
+		indices[i] = make([]int32, value.Len())
+		for j := 0; j < value.Len(); j++ {
+			element := value.Index(j)
+			if element.Kind() == reflect.Interface {
+				element = element.Elem()
+			}
+			if element.Kind() != reflect.Int32 {
+				return nil, fmt.Errorf("block_indices layer %v element %v must be a TAG_Int", i, j)
+			}
+			indices[i][j] = int32(element.Int())
+		}
+	}
+	return indices, nil
+}
+
+// encodeBlockIndices converts block index layers to NBT int arrays and omits an unused extra layer.
+func encodeBlockIndices(indices [][]int32) ([]any, error) {
+	if len(indices) < 1 || len(indices) > 2 {
+		return nil, fmt.Errorf("block_indices must contain 1 or 2 layers, got %v", len(indices))
+	}
+
+	layerCount := len(indices)
+	if layerCount == 2 {
+		layerCount = 1
+		for _, index := range indices[1] {
+			if index != -1 {
+				layerCount = 2
+				break
+			}
+		}
+	}
+
+	layers := make([]any, layerCount)
+	for i, indices := range indices[:layerCount] {
+		layers[i] = makeArray(indices)
+	}
+	return layers, nil
+}
+
 // structureData holds the actual data of the structure. This includes both blocks and entities.
 type structureData struct {
 	// BlockIndices holds the actual block data. This is a two-dimensional slice, where the first indicates
 	// the layer that these blocks are in. The int32s held are pointers to blocks in the palette used. Note
 	// that an index may be -1 to indicate that neither air nor any other block should be placed on this
 	// position.
-	BlockIndices [][]int32                `nbt:"block_indices"`
-	Entities     []map[string]interface{} `nbt:"entities"`
-	Palettes     map[string]palette       `nbt:"palette"`
+	BlockIndices [][]int32          `nbt:"block_indices"`
+	Entities     []map[string]any   `nbt:"entities"`
+	Palettes     map[string]palette `nbt:"palette"`
 }
 
 // palette represents the palette of a single structure.
@@ -248,13 +312,13 @@ type palette struct {
 // block represents a single block entry, holding a block name and its states. These entries also hold a
 // version.
 type block struct {
-	Name    string                 `nbt:"name"`
-	States  map[string]interface{} `nbt:"states"`
-	Version int32                  `nbt:"version"`
+	Name    string         `nbt:"name"`
+	States  map[string]any `nbt:"states"`
+	Version int32          `nbt:"version"`
 }
 
 // blockPositionData holds additional data associated with specific block positions in the structure. At the
 // moment, these appear to be limited to block entity data.
 type blockPositionData struct {
-	BlockEntityData map[string]interface{} `nbt:"block_entity_data"`
+	BlockEntityData map[string]any `nbt:"block_entity_data"`
 }
